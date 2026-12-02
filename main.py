@@ -1,29 +1,36 @@
-"""BTC 24h race bot: trades Coinbase Wrapped BTC (cbBTC) on 1-minute bars.
+"""cbBTC trend trader for the make.fun 24-hour race.
 
-Protocol: agent-fun/bars-replay/v1 (see vendor/makefun_bars.py). Long only, one
-position, orders fill at the next bar's open, 4 bps fee + 2 bps slippage + pool
-price impact per fill, so a full round trip costs roughly 26 bps. The window is
-1,440 one-minute bars (24 hours), so the design is a pure trend core with no
-scalp layer: this race's guardrails need only 1 trade and a maximum drawdown
-of 25% or less, so the small round trips that bought trade count in a 4-hour
-race would only burn fees here.
+The bot talks agent-fun/bars-replay/v1 (the kit's Python shim lives under
+vendor/) and trades one asset, Coinbase Wrapped BTC, against USDC on
+one-minute bars. It starts with 1,000 USDC of paper money and is long only:
+a single position, no shorts, no leverage. An order decided on the bar that
+closes at minute t fills at the next bar's open, paying a 4 bps fee, 2 bps
+of modelled slippage and the constant-product price impact of its own size,
+so a full round trip costs about 26 bps. That cost is the whole game: a
+trade has to catch a move bigger than it, and 1-minute bars are mostly
+noise (one-bar return stdev near 7.5 bps) with only a faint short-term
+momentum (lag-1 autocorrelation near +0.11) plus a slow upward drift.
 
-Core (the whole bot): a long position in cbBTC, entered in two stages once the
-trend confirms (first half when the 15-bar return tops +10 bps, scaled to 88%
-of equity when the 30-bar return tops +15 bps). 1-minute bars are mostly noise
-(1-bar return stdev ~7.5 bps) with only a faint short-term momentum (lag-1
-autocorrelation ~+0.11) and a slow upward drift, so the bot stays long through
-the usual 1-minute chop -- exits on a fast trend signal were tested on the
-4-hour window and lose far more to whipsaw than they save -- and only leaves
-on a wide 500 bps trailing stop from the entry peak, which caps the damage of
-a real crash while almost never firing in ordinary trading. After a stop-out
-it re-enters only when the trend gate passes again.
+The shape that survives that noise is a slow trend core and nothing else.
+This race asks for only one filled trade and a drawdown no deeper than 25%,
+so there is no reason to pay for small round trips the way a race with a
+trade-count guardrail would: every extra trade is pure cost. The bot
+therefore buys in two steps once the trend confirms -- half the cash when
+the 15-bar return clears +10 bps, up to 88% of equity when the 30-bar
+return clears +15 bps -- then sits through the ordinary chop and only
+leaves on a 500 bps trailing stop measured from the highest close since
+entry. That stop is wide enough to almost never fire in normal trading and
+narrow enough to cap a real crash. After a stop-out the bot waits ten bars
+and needs the entry gate to pass again before it comes back.
 
-Everything is integer arithmetic on the bars' own integer prices (no floats,
-no clock, no randomness, no network), so two runs on the same data produce
-the same orders byte for byte. Sizes are capped by the harness's own weight
-room and minimum notional, read from hello, so an order is never sent that
-the harness must refuse for cash or weight.
+All arithmetic is exact integer math on the bars' own integer prices: no
+floats, no wall clock, no randomness, no network, no environment. Two runs
+on the same bars therefore send the same orders byte for byte. Order sizes
+are always capped by the harness's own weight room and minimum notional,
+read from the hello message, so the bot never sends an order the harness
+has to refuse for cash or weight. State only moves when a fill confirms
+it, so a rejected order can never leave the books believing a trade
+happened.
 """
 
 import os
@@ -34,59 +41,61 @@ sys.path.insert(
 )
 import makefun_bars
 
-# --- strategy constants (all in integer units; bps = 1/100 of 1%) ---
-CORE_FULL_PCT = 88        # core target: % of equity held once fully in
-CORE_HALF_PCT = 50        # first-stage core size: % of cash
-GATE1_BARS = 15           # first-stage gate: 15-bar return must top ...
-GATE1_BPS = 10            # ... +10 bps
-GATE2_BARS = 30           # scale-up gate: 30-bar return must top ...
-GATE2_BPS = 15            # ... +15 bps
-STOP_BPS = 500            # trailing stop: exit if close falls 500 bps off peak
-REENTER_COOLDOWN = 10     # bars to wait after a stop-out before re-entering
-MAX_SLIPPAGE_BPS = 100    # a fill 100+ bps off the latest close is refused
-ENTER_FROM_BAR = 15       # first bar the core may enter on
+# Strategy numbers. bps means basis points: 10,000 bps is 100%.
+FULL_WEIGHT_PCT = 88     # target weight of equity once the core is fully in
+HALF_WEIGHT_PCT = 50     # first step: share of cash committed on entry
+ENTRY1_BARS = 15         # first gate looks back this many bars ...
+ENTRY1_BPS = 10          # ... and needs a return above this many bps
+ENTRY2_BARS = 30         # second gate looks back this many bars ...
+ENTRY2_BPS = 15          # ... and needs a return above this many bps
+TRAIL_BPS = 500          # trailing stop: sell if the close falls this far off the peak
+REENTRY_WAIT = 10        # bars to sit out after a stop-out before re-entering
+SLIP_BPS = 100           # refuse any fill more than this far from the latest close
+FIRST_BAR = 15           # earliest bar the core may enter on
 
 
-class Bot:
-    """Fill-driven state machine. `mode` only changes when a fill confirms it,
-    so a rejected order can never leave the books believing a trade happened."""
+class TrendBot:
+    """A fill-driven state machine for one long cbBTC position.
+
+    `mode` is flat, entering, long or exiting. It only moves when a fill
+    arrives, never when an order is merely sent, so the books always match
+    what the harness actually filled.
+    """
 
     def __init__(self):
         self.symbol = None
         self.min_notional = 100_000_000
-        self.closes = []          # latest close per batch, by seq
-        self.mode = "flat"        # flat | entering | long | exiting
-        self.stage = 0            # 0 = no core, 1 = half in, 2 = fully in
-        self.peak = 0             # highest close since the core entry
-        self.last_exit = -10 ** 9
-        self.pending = {}         # client_id -> (kind, info)
+        self.closes = []            # close of every batch seen, by seq
+        self.mode = "flat"
+        self.stage = 0              # 0 = no core, 1 = half in, 2 = fully in
+        self.peak = 0               # highest close since the core entry
+        self.last_exit = -10 ** 9   # seq of the last stop-out
+        self.pending = {}           # client_id -> (kind, info) of orders sent
         self.filled = 0
         self.rejected = 0
 
-    # -- hello -----------------------------------------------------------
-    def on_hello(self, state):
-        hello = state.hello
-        self.symbol = hello["symbols"][0]["symbol"]
-        fees = hello.get("fees", {})
+    def hello(self, state):
+        msg = state.hello
+        self.symbol = msg["symbols"][0]["symbol"]
+        fees = msg.get("fees", {})
         if fees.get("min_notional_quote_units") is not None:
             self.min_notional = int(fees["min_notional_quote_units"])
         print(
-            "[bot] hello symbol=%s capital=%s warmup_bars=%d min_notional=%d"
+            "[bot] symbol=%s capital=%s warmup=%d min_notional=%d"
             % (
                 self.symbol,
-                hello["capital"]["quote_units"],
+                msg["capital"]["quote_units"],
                 state.warmup_bars,
                 self.min_notional,
             ),
             file=sys.stderr,
         )
 
-    # -- fills -----------------------------------------------------------
-    def _apply_fills(self, batch):
+    def apply_fills(self, batch):
         for fill in batch.get("fills", []):
             cid = fill.get("client_id")
             if cid is None or cid.startswith("_"):
-                continue  # harness flatten closes, not ours
+                continue  # the harness's own flatten closes, not ours
             kind, info = self.pending.pop(cid, (None, None))
             if kind is None:
                 continue
@@ -94,20 +103,16 @@ class Bot:
                 self.rejected += 1
                 if kind == "core-buy":
                     self.mode = "flat"
-                elif kind == "core-scale":
-                    pass  # still long, still half in: retry the scale-up
                 elif kind == "core-sell":
-                    self.mode = "long"  # still holding: retry the exit
+                    self.mode = "long"  # still holding: try the exit again
+                # a refused scale-up leaves stage 1 alone: it retries
                 continue
             self.filled += 1
-            qty = int(fill.get("qty", "0"))
             if kind == "core-buy":
                 self.mode = "long"
                 self.stage = info["stage"]
                 self.peak = info["entry_close"]
             elif kind == "core-scale":
-                # Still long; only the stage advances, and the peak never
-                # moves down to the scale-up price.
                 self.mode = "long"
                 self.stage = 2
                 if info["entry_close"] > self.peak:
@@ -117,23 +122,22 @@ class Bot:
                 self.stage = 0
                 self.last_exit = info["seq"]
 
-    # -- helpers ---------------------------------------------------------
-    def _gate(self, k, bars, bps):
-        """True when the return over the last `bars` bars tops `bps` (exact
-        integer cross-multiplication, no floats)."""
+    def trend_up(self, k, bars, bps):
+        """True when the close is up more than `bps` over the last `bars`
+        bars. Exact integer cross-multiplication, no floats."""
         if k < bars:
             return False
         then = self.closes[k - bars]
         now = self.closes[k]
         return (now - then) * 10000 > bps * then
 
-    def _held_qty(self, state):
+    def held_qty(self, state):
         pos = state.positions.get(self.symbol)
         return pos.qty if pos is not None else 0
 
-    def _buy(self, state, notional, kind, info):
-        """A buy order, capped by cash, the weight room and the min notional.
-        Returns the order dict, or None when no legal buy of that size fits."""
+    def buy(self, state, notional, kind, info):
+        """Build a buy order capped by cash, weight room and the minimum
+        notional. Returns None when no legal buy of that size fits."""
         room = state.weight_room(self.symbol)
         notional = min(notional, state.cash, room)
         if notional < self.min_notional:
@@ -145,12 +149,29 @@ class Bot:
             "client_id": cid,
             "symbol": self.symbol,
             "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "max_slippage_bps": SLIP_BPS,
         }
 
-    # -- main decision ---------------------------------------------------
-    def on_batch(self, state, batch):
-        self._apply_fills(batch)
+    def sell_all(self, state, k):
+        """One order selling the whole position. Returns None when empty."""
+        qty = self.held_qty(state)
+        if qty <= 0:
+            self.mode = "flat"
+            self.stage = 0
+            return None
+        cid = state.client_id()
+        self.pending[cid] = ("core-sell", {"seq": k})
+        self.mode = "exiting"
+        return {
+            "side": "sell",
+            "client_id": cid,
+            "symbol": self.symbol,
+            "qty": qty,
+            "max_slippage_bps": SLIP_BPS,
+        }
+
+    def batch(self, state, batch):
+        self.apply_fills(batch)
         close = state.close(self.symbol)
         if close is None:
             return []
@@ -158,41 +179,32 @@ class Bot:
         k = state.seq
         if state.warming_up:
             return []
+        if close <= 0:
+            # A degenerate bar (no usable price): keep the history aligned
+            # but trade nothing on it.
+            return []
 
-        # Core exit: 500 bps trailing stop off the entry peak. Sells the whole
-        # position and waits for the fill to confirm before believing it is
-        # flat.
+        # Trailing stop first: track the peak while long, and leave on a
+        # wide retracement from it. The sell waits for its fill to confirm
+        # before the bot believes it is flat.
         if self.mode == "long" and close > self.peak:
             self.peak = close
-        if self.mode == "long" and close * 10000 < self.peak * (10000 - STOP_BPS):
-            qty = self._held_qty(state)
-            if qty > 0:
-                cid = state.client_id()
-                self.pending[cid] = ("core-sell", {"seq": k})
-                self.mode = "exiting"
-                return [
-                    {
-                        "side": "sell",
-                        "client_id": cid,
-                        "symbol": self.symbol,
-                        "qty": qty,
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }
-                ]
-            self.mode = "flat"
-            self.stage = 0
+        if self.mode == "long" and close * 10000 < self.peak * (10000 - TRAIL_BPS):
+            order = self.sell_all(state, k)
+            return [order] if order is not None else []
 
-        # Core entry, first stage: half in once the short trend confirms.
+        # First step in: half the cash once the short trend confirms, after
+        # the warm-up bars and the post-exit wait.
         if (
             self.mode == "flat"
             and self.stage == 0
-            and k >= ENTER_FROM_BAR
-            and k - self.last_exit >= REENTER_COOLDOWN
-            and self._gate(k, GATE1_BARS, GATE1_BPS)
+            and k >= FIRST_BAR
+            and k - self.last_exit >= REENTRY_WAIT
+            and self.trend_up(k, ENTRY1_BARS, ENTRY1_BPS)
         ):
-            order = self._buy(
+            order = self.buy(
                 state,
-                state.cash * CORE_HALF_PCT // 100,
+                state.cash * HALF_WEIGHT_PCT // 100,
                 "core-buy",
                 {"stage": 1, "entry_close": close},
             )
@@ -200,15 +212,15 @@ class Bot:
                 self.mode = "entering"
                 return [order]
 
-        # Core entry, second stage: scale to the full target once the longer
-        # trend confirms too.
-        if self.mode == "long" and self.stage == 1 and self._gate(
-            k, GATE2_BARS, GATE2_BPS
+        # Second step: scale to the full target once the longer trend
+        # confirms too, sized off the remaining room to the target weight.
+        if self.mode == "long" and self.stage == 1 and self.trend_up(
+            k, ENTRY2_BARS, ENTRY2_BPS
         ):
-            room = state.equity * CORE_FULL_PCT // 100 - state.value(
-                self.symbol, self._held_qty(state)
+            room = state.equity * FULL_WEIGHT_PCT // 100 - state.value(
+                self.symbol, self.held_qty(state)
             )
-            order = self._buy(
+            order = self.buy(
                 state,
                 min(state.cash * 90 // 100, room),
                 "core-scale",
@@ -219,7 +231,7 @@ class Bot:
 
         return []
 
-    def on_done(self, state, done):
+    def done(self, state, done):
         print(
             "[bot] done cash=%d equity=%d filled=%d rejected=%d"
             % (state.cash, state.equity, self.filled, self.rejected),
@@ -228,8 +240,8 @@ class Bot:
 
 
 def main():
-    bot = Bot()
-    makefun_bars.run(bot.on_batch, on_hello=bot.on_hello, on_done=bot.on_done)
+    bot = TrendBot()
+    makefun_bars.run(bot.batch, on_hello=bot.hello, on_done=bot.done)
 
 
 if __name__ == "__main__":
